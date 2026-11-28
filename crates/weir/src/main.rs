@@ -9,7 +9,7 @@ use anyhow::Result;
 use clap::Parser;
 use tracing::info;
 
-/// Weir - A high-performance Discord REST API proxy.
+/// A high-performance Discord REST API proxy.
 #[derive(Parser, Debug)]
 #[command(name = "weir", version, about, long_about = None)]
 struct Cli {
