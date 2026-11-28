@@ -45,26 +45,8 @@ impl Bucket {
         let now = elapsed_millis();
         let reset_at = self.reset_at_ms.load(Ordering::Acquire);
 
-        if now >= reset_at
-            && self
-                .reset_at_ms
-                .compare_exchange(
-                    reset_at,
-                    now + REFILL_FALLBACK_MS,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-        {
-            let observed = self.state.load(Ordering::Acquire);
-            let (_, epoch) = unpack_state(observed);
-            let limit = self.limit.load(Ordering::Relaxed);
-            let _ = self.state.compare_exchange(
-                observed,
-                pack_state(limit, epoch.wrapping_add(1)),
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            );
+        if now >= reset_at {
+            self.refill(reset_at, now);
         }
 
         let acquired = self
@@ -85,19 +67,44 @@ impl Bucket {
         acquired
     }
 
+    /// Reads the state before claiming the window so a racing `update()` wins.
+    fn refill(&self, reset_at: u64, now: u64) {
+        let observed = self.state.load(Ordering::Acquire);
+        if self
+            .reset_at_ms
+            .compare_exchange(
+                reset_at,
+                now + REFILL_FALLBACK_MS,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let (_, epoch) = unpack_state(observed);
+        let limit = self.limit.load(Ordering::Relaxed);
+        let _ = self.state.compare_exchange(
+            observed,
+            pack_state(limit, epoch.wrapping_add(1)),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+    }
+
     /// Update bucket state from Discord response headers.
     pub fn update(&self, remaining: u32, limit: u32, reset_after_secs: f64) {
         let now = elapsed_millis();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let reset_at = now + (reset_after_secs * 1000.0) as u64;
         self.limit.store(limit, Ordering::Release);
+        self.reset_at_ms.store(reset_at, Ordering::Release);
         let _ = self
             .state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 let (_, epoch) = unpack_state(current);
                 Some(pack_state(remaining, epoch.wrapping_add(1)))
             });
-        self.reset_at_ms.store(reset_at, Ordering::Release);
         self.last_used_ms.store(now, Ordering::Relaxed);
     }
 
