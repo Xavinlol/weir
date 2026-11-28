@@ -56,7 +56,7 @@ pub async fn handle(
         other => Cow::Owned(other.to_owned()),
     };
 
-    debug!(%method, %path, "proxying request");
+    debug!(%method, path = %redact_path(path), "proxying request");
 
     let request_start = Instant::now();
     let auth_type = extract_auth_type(&parts.headers);

@@ -279,7 +279,7 @@ impl RedisRateLimiter {
 
         let mut conn = if config.cluster_nodes.is_empty() {
             let client = Client::open(config.url.clone())
-                .with_context(|| format!("invalid redis url: {}", config.url))?;
+                .with_context(|| format!("invalid redis url: {}", redact_url(&config.url)))?;
             let cm_config = ConnectionManagerConfig::new()
                 .set_connection_timeout(Some(config.connect_timeout))
                 .set_response_timeout(Some(config.command_timeout));
@@ -314,7 +314,7 @@ impl RedisRateLimiter {
         let degraded = Arc::new(AtomicBool::new(false));
         let failures = Arc::new(AtomicU32::new(0));
 
-        info!(url = %config.url, prefix = %config.key_prefix, "redis backend ready");
+        info!(url = %redact_url(&config.url), prefix = %config.key_prefix, "redis backend ready");
         gauge!("weir_redis_fallback_active").set(0.0);
 
         let probe_key = Arc::new(Mutex::new(cf_key(&config.key_prefix)));
@@ -1018,9 +1018,32 @@ impl AcquireOutcome {
     }
 }
 
+fn redact_url(url: &str) -> String {
+    let (scheme, rest) = url.find("://").map_or(("", url), |i| url.split_at(i + 3));
+    let (userinfo, host) = rest
+        .rsplit_once('@')
+        .map_or(("", rest), |(_, host)| ("***@", host));
+    let host = host.split_once('?').map_or(host, |(host, _)| host);
+    format!("{scheme}{userinfo}{host}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redact_url_hides_credentials() {
+        assert_eq!(
+            redact_url("redis://user:p@ss@cache:6379/0"),
+            "redis://***@cache:6379/0"
+        );
+        assert_eq!(
+            redact_url("redis+unix:///tmp/redis.sock?pass=secret"),
+            "redis+unix:///tmp/redis.sock"
+        );
+        assert_eq!(redact_url("redis://:pa?ss@cache"), "redis://***@cache");
+        assert_eq!(redact_url("redis://cache:6379"), "redis://cache:6379");
+    }
 
     #[test]
     fn jitter_up_never_shortens_the_wait() {
