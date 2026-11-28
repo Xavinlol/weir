@@ -110,22 +110,6 @@ pub async fn handle(
             );
             return Err(rate_limit_response(retry_after, LimitKind::Bucket));
         }
-        AcquireResult::QueueTimeout => {
-            debug!(bucket = %bucket_key, "queue timeout");
-            counter!("weir_rate_limited_total", "kind" => "queue_timeout").increment(1);
-            record_request(
-                method_str,
-                Cow::Borrowed("429"),
-                auth_label,
-                bot_id,
-                route_label,
-                request_start,
-            );
-            return Err(rate_limit_response(
-                Duration::from_secs(1),
-                LimitKind::Bucket,
-            ));
-        }
         AcquireResult::TokenDisabled => {
             warn!("token disabled due to consecutive errors");
             counter!("weir_rate_limited_total", "kind" => "token_disabled").increment(1);

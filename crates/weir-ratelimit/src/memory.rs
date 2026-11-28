@@ -1,16 +1,17 @@
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use dashmap::DashMap;
+use tokio::sync::Notify;
 
 use crate::bucket::Bucket;
 use crate::global::GlobalRateLimit;
 use crate::invalid::InvalidRequestCounter;
 use crate::protection::{TokenHealth, WebhookHealth};
-use crate::queue::RequestQueue;
 use crate::route::BucketKey;
 
 /// Result of a rate limit acquire check.
@@ -20,7 +21,6 @@ pub enum AcquireResult {
     CloudflareLimited { retry_after: Duration },
     GlobalLimited { retry_after: Duration },
     BucketLimited { retry_after: Duration },
-    QueueTimeout,
     TokenDisabled,
     WebhookDisabled,
 }
@@ -82,11 +82,31 @@ impl CloudflareState {
     }
 }
 
-/// A bucket entry holding both the bucket state and its request queue.
 #[derive(Debug)]
 pub struct BucketEntry {
     pub bucket: Bucket,
-    pub queue: RequestQueue,
+    released: Notify,
+}
+
+impl BucketEntry {
+    fn new(hash: String) -> Self {
+        Self {
+            bucket: Bucket::new(hash),
+            released: Notify::new(),
+        }
+    }
+
+    /// Waits until a token is free, either released early or by the bucket resetting.
+    async fn acquire(&self) {
+        loop {
+            let mut released = pin!(self.released.notified());
+            released.as_mut().enable();
+            if self.bucket.try_acquire() {
+                return;
+            }
+            let _ = tokio::time::timeout(self.bucket.reset_in(), released).await;
+        }
+    }
 }
 
 /// Per-token rate limit state.
@@ -107,6 +127,14 @@ impl TokenState {
             route_map: DashMap::new(),
             buckets: DashMap::new(),
         }
+    }
+
+    fn bucket(&self, hash_key: &str) -> Arc<BucketEntry> {
+        let entry = self
+            .buckets
+            .entry(hash_key.to_owned())
+            .or_insert_with(|| Arc::new(BucketEntry::new(hash_key.to_owned())));
+        Arc::clone(entry.value())
     }
 
     /// Evicts expired buckets along with the routes that point at them. Returns the eviction count.
@@ -166,7 +194,7 @@ pub struct MemoryRateLimiter {
     /// Shared state for unauthenticated requests (webhooks with token in URL).
     ip_state: Arc<TokenState>,
     global_limit_default: u32,
-    queue_timeout_ms: u64,
+    queue_timeout: Duration,
     overrides: HashMap<String, u32>,
     token_error_threshold: u32,
     webhook_404_threshold: u32,
@@ -181,7 +209,7 @@ impl MemoryRateLimiter {
             tokens: DashMap::new(),
             ip_state: Arc::new(TokenState::new(config.global_limit_default)),
             global_limit_default: config.global_limit_default,
-            queue_timeout_ms: config.queue_timeout_ms,
+            queue_timeout: Duration::from_millis(config.queue_timeout_ms),
             overrides: config.overrides,
             token_error_threshold: config.token_error_threshold,
             webhook_404_threshold: config.webhook_404_threshold,
@@ -208,17 +236,6 @@ impl MemoryRateLimiter {
             }
             AuthType::Webhook => Arc::clone(&self.ip_state),
         }
-    }
-
-    /// Get or create a bucket entry for the given hash key.
-    fn get_or_create_bucket(&self, state: &TokenState, hash_key: &str) -> Arc<BucketEntry> {
-        let entry = state.buckets.entry(hash_key.to_owned()).or_insert_with(|| {
-            Arc::new(BucketEntry {
-                bucket: Bucket::new(hash_key.to_owned()),
-                queue: RequestQueue::new(self.queue_timeout_ms),
-            })
-        });
-        Arc::clone(entry.value())
     }
 
     /// Check rate limits before forwarding a request to Discord.
@@ -254,19 +271,19 @@ impl MemoryRateLimiter {
             None => return AcquireResult::Allowed, // Unknown route: fail open
         };
 
-        let entry = self.get_or_create_bucket(&state, &hash_key);
+        let entry = state.bucket(&hash_key);
 
         if entry.bucket.try_acquire() {
             return AcquireResult::Allowed;
         }
 
-        let _ = entry.queue.wait().await;
-        if entry.bucket.try_acquire() {
-            return AcquireResult::Allowed;
+        match tokio::time::timeout(self.queue_timeout, entry.acquire()).await {
+            Ok(()) => AcquireResult::Allowed,
+            Err(_) if entry.bucket.try_acquire() => AcquireResult::Allowed,
+            Err(_) => AcquireResult::BucketLimited {
+                retry_after: entry.bucket.reset_in(),
+            },
         }
-
-        let retry_after = Duration::from_secs(1);
-        AcquireResult::BucketLimited { retry_after }
     }
 
     /// Run periodic cleanup of expired buckets.
@@ -316,22 +333,11 @@ impl MemoryRateLimiter {
             }
 
             let hash_key = format!("{hash}:{}", key.major_id);
-            let entry = self.get_or_create_bucket(&state, &hash_key);
+            let entry = state.bucket(&hash_key);
 
             if let (Some(rem), Some(lim), Some(reset)) = (remaining, limit, reset_after) {
                 entry.bucket.update(rem, lim, reset);
-
-                if rem > 0 {
-                    // Wake queued requests immediately
-                    entry.queue.wake_all();
-                } else if reset > 0.0 {
-                    // Wake queued requests after the reset window expires
-                    let wake_entry = Arc::clone(&entry);
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs_f64(reset)).await;
-                        wake_entry.queue.wake_all();
-                    });
-                }
+                entry.released.notify_waiters();
             }
         }
     }
@@ -357,26 +363,19 @@ impl MemoryRateLimiter {
             return;
         }
 
-        let hash_key = {
-            let hash_ref = state.route_map.get(key);
-            match hash_ref {
-                Some(h) => format!("{}:{}", h.value(), key.major_id),
-                None => return,
-            }
+        let Some(hash_key) = state
+            .route_map
+            .get(key)
+            .map(|hash| format!("{}:{}", hash.value(), key.major_id))
+        else {
+            return;
         };
-        let entry = state.buckets.get(&hash_key).map(|r| Arc::clone(r.value()));
-        if let Some(entry) = entry {
-            entry
-                .bucket
-                .update(0, entry.bucket.limit(), retry_after.as_secs_f64());
-
-            // Wake queued requests after the retry window expires
-            let wake_entry = Arc::clone(&entry);
-            tokio::spawn(async move {
-                tokio::time::sleep(retry_after).await;
-                wake_entry.queue.wake_all();
-            });
-        }
+        let Some(entry) = state.buckets.get(&hash_key) else {
+            return;
+        };
+        entry
+            .bucket
+            .update(0, entry.bucket.limit(), retry_after.as_secs_f64());
     }
 
     /// Report a Discord response for health tracking. Returns a `HealthEvent`
@@ -574,7 +573,7 @@ mod tests {
         manager.update_from_response(&auth, &followup, Some("fh"), Some(0), Some(5), Some(60.0));
         assert!(matches!(
             manager.acquire(&auth, &followup).await,
-            AcquireResult::BucketLimited { .. } | AcquireResult::QueueTimeout
+            AcquireResult::BucketLimited { .. }
         ));
     }
 
@@ -686,10 +685,7 @@ mod tests {
 
         // Third request: bucket exhausted, will queue and timeout
         let result = manager.acquire(&auth, &key).await;
-        assert!(matches!(
-            result,
-            AcquireResult::BucketLimited { .. } | AcquireResult::QueueTimeout
-        ));
+        assert!(matches!(result, AcquireResult::BucketLimited { .. }));
     }
 
     #[tokio::test]
@@ -942,7 +938,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rem_zero_schedules_wake() {
+    async fn waiter_acquires_after_reset() {
         let manager = MemoryRateLimiter::new(ManagerConfig {
             queue_timeout_ms: 5_000,
             ..Default::default()
@@ -950,17 +946,83 @@ mod tests {
         let auth = AuthType::Bot("123".to_owned());
         let key = test_key("GET", Resource::Channels, "456");
 
-        // Teach route, consume the single token, then drain the bucket
         manager.update_from_response(&auth, &key, Some("abc"), Some(1), Some(1), Some(0.3));
         let _ = manager.acquire(&auth, &key).await;
-        manager.update_from_response(&auth, &key, Some("abc"), Some(0), Some(1), Some(0.3));
 
-        // Deferred wake should fire well before queue_timeout_ms
         let start = std::time::Instant::now();
         assert!(matches!(
             manager.acquire(&auth, &key).await,
             AcquireResult::Allowed
         ));
         assert!(start.elapsed() < Duration::from_millis(1_500));
+    }
+
+    #[tokio::test]
+    async fn waiter_acquires_after_drained_reset() {
+        let manager = MemoryRateLimiter::new(ManagerConfig {
+            queue_timeout_ms: 5_000,
+            ..Default::default()
+        });
+        let auth = AuthType::Bot("123".to_owned());
+        let key = test_key("GET", Resource::Channels, "456");
+
+        manager.update_from_response(&auth, &key, Some("abc"), Some(0), Some(1), Some(0.3));
+
+        let start = std::time::Instant::now();
+        assert!(matches!(
+            manager.acquire(&auth, &key).await,
+            AcquireResult::Allowed
+        ));
+        assert!(start.elapsed() < Duration::from_millis(1_500));
+    }
+
+    #[tokio::test]
+    async fn waiter_follows_earlier_reset() {
+        let manager = Arc::new(MemoryRateLimiter::new(ManagerConfig {
+            queue_timeout_ms: 5_000,
+            ..Default::default()
+        }));
+        let auth = AuthType::Bot("123".to_owned());
+        let key = test_key("GET", Resource::Channels, "456");
+
+        manager.update_from_response(&auth, &key, Some("abc"), Some(0), Some(1), Some(60.0));
+
+        let waiter = {
+            let (manager, auth, key) = (Arc::clone(&manager), auth.clone(), key.clone());
+            tokio::spawn(async move { manager.acquire(&auth, &key).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        manager.update_from_response(&auth, &key, Some("abc"), Some(0), Some(1), Some(0.1));
+
+        let result = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter kept sleeping on the stale reset")
+            .unwrap();
+        assert!(matches!(result, AcquireResult::Allowed));
+    }
+
+    #[tokio::test]
+    async fn waiter_released_by_fresh_capacity() {
+        let manager = Arc::new(MemoryRateLimiter::new(ManagerConfig {
+            queue_timeout_ms: 5_000,
+            ..Default::default()
+        }));
+        let auth = AuthType::Bot("123".to_owned());
+        let key = test_key("GET", Resource::Channels, "456");
+
+        manager.update_from_response(&auth, &key, Some("abc"), Some(0), Some(1), Some(60.0));
+
+        let waiter = {
+            let (manager, auth, key) = (Arc::clone(&manager), auth.clone(), key.clone());
+            tokio::spawn(async move { manager.acquire(&auth, &key).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        manager.update_from_response(&auth, &key, Some("abc"), Some(1), Some(1), Some(60.0));
+
+        let result = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter not released")
+            .unwrap();
+        assert!(matches!(result, AcquireResult::Allowed));
     }
 }

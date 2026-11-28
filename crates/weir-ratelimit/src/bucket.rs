@@ -102,6 +102,12 @@ impl Bucket {
     }
 
     #[inline]
+    pub fn reset_in(&self) -> Duration {
+        let reset_at = self.reset_at_ms.load(Ordering::Acquire);
+        Duration::from_millis(reset_at.saturating_sub(elapsed_millis()))
+    }
+
+    #[inline]
     pub fn limit(&self) -> u32 {
         self.limit.load(Ordering::Relaxed)
     }
