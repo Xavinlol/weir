@@ -550,29 +550,20 @@ fn metrics_route(path: &str) -> String {
     };
 
     let mut result = String::with_capacity(path.len());
+    let mut prev = "";
 
-    for segment in path.split('/') {
-        if segment.is_empty() {
-            continue;
-        }
+    for segment in path.split('/').filter(|s| !s.is_empty()) {
         result.push('/');
-
-        if segment.starts_with('@') || segment.starts_with("%40") {
-            result.push('@');
-            let name = segment
-                .strip_prefix('@')
-                .or_else(|| segment.strip_prefix("%40"))
-                .unwrap_or(segment);
-            result.push_str(name);
-        } else if !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit()) {
-            result.push_str("{id}");
-        } else if segment.len() >= 60 {
-            result.push_str("{token}");
-        } else if is_api_keyword(segment) {
-            result.push_str(segment);
-        } else {
-            result.push_str("{val}");
-        }
+        result.push_str(match segment {
+            "@me" | "%40me" => "@me",
+            "@original" | "%40original" => "@original",
+            _ if matches!(prev, "invites" | "templates") => "{val}",
+            s if s.bytes().all(|b| b.is_ascii_digit()) => "{id}",
+            s if s.len() >= 60 => "{token}",
+            s if is_api_keyword(s) => s,
+            _ => "{val}",
+        });
+        prev = segment;
     }
 
     if result.is_empty() {
@@ -789,6 +780,19 @@ mod tests {
     #[test]
     fn metrics_route_api_non_version_v_prefix() {
         assert_eq!(metrics_route("/api/voice/regions"), "/voice/regions");
+    }
+
+    #[test]
+    fn metrics_route_hides_codes() {
+        assert_eq!(
+            metrics_route("/api/v10/invites/discord-developers"),
+            "/invites/{val}"
+        );
+        assert_eq!(
+            metrics_route("/api/v10/guilds/123456789012345678/templates/abcdef"),
+            "/guilds/{id}/templates/{val}"
+        );
+        assert_eq!(metrics_route("/api/v10/users/@someone"), "/users/{val}");
     }
 
     #[test]
