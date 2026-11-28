@@ -417,15 +417,7 @@ async fn handle_429(
 ) {
     let is_global = rl_headers.is_global;
     let is_cloudflare = !has_via;
-
-    let header_retry = rl_headers.reset_after.unwrap_or(1.0);
-    let body_retry = serde_json::from_slice::<RateLimitBody>(body)
-        .ok()
-        .and_then(|b| b.retry_after)
-        .unwrap_or(0.0);
-    let retry_after_secs = header_retry
-        .max(body_retry)
-        .clamp(0.0, MAX_RESET_AFTER_SECS);
+    let retry_after_secs = retry_after_secs(rl_headers, body);
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let retry_after = Duration::from_millis((retry_after_secs * 1000.0) as u64);
@@ -460,9 +452,24 @@ async fn handle_429(
             rl_headers.bucket.as_deref(),
             Some(0),
             rl_headers.limit,
-            rl_headers.reset_after,
+            Some(retry_after_secs),
         )
         .await;
+}
+
+fn retry_after_secs(rl_headers: &RateLimitHeaders, body: &[u8]) -> f64 {
+    let body_retry = serde_json::from_slice::<RateLimitBody>(body)
+        .ok()
+        .and_then(|b| b.retry_after);
+    [
+        rl_headers.reset_after,
+        body_retry.or(rl_headers.retry_after),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(f64::max)
+    .unwrap_or(1.0)
+    .clamp(0.0, MAX_RESET_AFTER_SECS)
 }
 
 #[inline]
@@ -642,6 +649,8 @@ fn rate_limit_response(retry_after: Duration, kind: LimitKind) -> Response<Body>
 
 #[cfg(test)]
 mod tests {
+    use axum::http::HeaderMap;
+
     use super::*;
 
     #[test]
@@ -663,6 +672,31 @@ mod tests {
         let resp = rate_limit_response(Duration::from_secs(30), LimitKind::Cloudflare);
         assert!(resp.headers().get("via").is_none());
         assert_eq!(resp.headers().get("retry-after").unwrap(), "30");
+    }
+
+    #[test]
+    fn retry_after_prefers_precise_sources() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-reset-after", "0.25".parse().unwrap());
+        headers.insert("retry-after", "1".parse().unwrap());
+        let route = RateLimitHeaders::from_headers(&headers);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", "65".parse().unwrap());
+        let cloudflare = RateLimitHeaders::from_headers(&headers);
+
+        let bare = RateLimitHeaders::from_headers(&HeaderMap::new());
+
+        for (rl, body, want) in [
+            (&route, &br#"{"retry_after": 0.3}"#[..], 0.3),
+            (&route, b"<html>", 1.0),
+            (&cloudflare, b"<html>", 65.0),
+            (&bare, br#"{"retry_after": 70.2}"#, 70.2),
+            (&bare, b"", 1.0),
+        ] {
+            let got = retry_after_secs(rl, body);
+            assert!((got - want).abs() < f64::EPSILON, "{got} != {want}");
+        }
     }
 
     #[test]

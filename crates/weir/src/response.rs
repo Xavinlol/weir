@@ -5,6 +5,7 @@ pub struct RateLimitHeaders {
     pub limit: Option<u32>,
     pub remaining: Option<u32>,
     pub reset_after: Option<f64>,
+    pub retry_after: Option<f64>,
     pub is_global: bool,
     pub scope: Option<RateLimitScope>,
 }
@@ -26,9 +27,8 @@ impl RateLimitHeaders {
             bucket: header_str(headers, "x-ratelimit-bucket"),
             limit: header_parse(headers, "x-ratelimit-limit"),
             remaining: header_parse(headers, "x-ratelimit-remaining"),
-            reset_after: header_parse::<f64>(headers, "x-ratelimit-reset-after")
-                .filter(|v| v.is_finite())
-                .map(|v| v.clamp(0.0, MAX_RESET_AFTER_SECS)),
+            reset_after: header_secs(headers, "x-ratelimit-reset-after"),
+            retry_after: header_secs(headers, "retry-after"),
             is_global: headers
                 .get("x-ratelimit-global")
                 .and_then(|v| v.to_str().ok())
@@ -64,6 +64,13 @@ fn header_parse<T: std::str::FromStr>(headers: &axum::http::HeaderMap, name: &st
     headers.get(name)?.to_str().ok()?.parse().ok()
 }
 
+#[inline]
+fn header_secs(headers: &axum::http::HeaderMap, name: &str) -> Option<f64> {
+    header_parse::<f64>(headers, name)
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, MAX_RESET_AFTER_SECS))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,9 +98,11 @@ mod tests {
     fn extract_global_rate_limit() {
         let mut headers = HeaderMap::new();
         headers.insert("x-ratelimit-global", "true".parse().unwrap());
+        headers.insert("retry-after", "65".parse().unwrap());
 
         let rl = RateLimitHeaders::from_headers(&headers);
         assert!(rl.is_global);
+        assert_eq!(rl.retry_after, Some(65.0));
     }
 
     #[test]
