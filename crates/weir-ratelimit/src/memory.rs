@@ -303,7 +303,7 @@ impl MemoryRateLimiter {
         let mut evicted = self.ip_state.prune(ttl);
         self.tokens.retain(|_, state| {
             evicted += state.prune(ttl);
-            !state.buckets.is_empty() || !state.route_map.is_empty()
+            !state.buckets.is_empty() || !state.route_map.is_empty() || state.health.is_disabled()
         });
         self.webhook_health.cleanup_idle();
         evicted
@@ -934,6 +934,23 @@ mod tests {
         assert!(matches!(
             manager.acquire(&auth, &key).await,
             AcquireResult::Allowed
+        ));
+    }
+
+    #[tokio::test]
+    async fn cleanup_keeps_disabled_tokens() {
+        let manager = MemoryRateLimiter::new(ManagerConfig {
+            token_error_threshold: 1,
+            ..Default::default()
+        });
+        let auth = AuthType::Bot("123".to_owned());
+        let key = test_key("GET", Resource::Channels, "456");
+
+        manager.report_response(&auth, &key, 401, true);
+        manager.cleanup_expired(Duration::ZERO);
+        assert!(matches!(
+            manager.acquire(&auth, &key).await,
+            AcquireResult::TokenDisabled
         ));
     }
 
