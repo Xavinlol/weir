@@ -907,7 +907,7 @@ impl RedisRateLimiter {
             AuthType::Bot(id) | AuthType::Bearer(id) => (
                 self.token_health_key(id),
                 self.config.token_error_threshold,
-                has_via && (status == 401 || status == 403),
+                has_via && status == 401,
             ),
             AuthType::Webhook => (
                 self.webhook_health_key(&key.major_id),

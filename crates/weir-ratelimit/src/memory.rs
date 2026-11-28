@@ -402,7 +402,7 @@ impl MemoryRateLimiter {
                 if (200..300).contains(&status) {
                     state.health.report_success();
                 } else if has_via
-                    && (status == 401 || status == 403)
+                    && status == 401
                     && state.health.report_error(self.token_error_threshold)
                 {
                     return HealthEvent::TokenDisabled;
@@ -931,6 +931,27 @@ mod tests {
         let key = test_key("GET", Resource::Channels, "456");
 
         manager.webhook_health.report_404(&key.major_id, 1);
+        assert!(matches!(
+            manager.acquire(&auth, &key).await,
+            AcquireResult::Allowed
+        ));
+    }
+
+    #[tokio::test]
+    async fn forbidden_never_disables_token() {
+        let manager = MemoryRateLimiter::new(ManagerConfig {
+            token_error_threshold: 2,
+            ..Default::default()
+        });
+        let auth = AuthType::Bot("123".to_owned());
+        let key = test_key("POST", Resource::Channels, "456");
+
+        for _ in 0..5 {
+            assert_eq!(
+                manager.report_response(&auth, &key, 403, true),
+                HealthEvent::None
+            );
+        }
         assert!(matches!(
             manager.acquire(&auth, &key).await,
             AcquireResult::Allowed
