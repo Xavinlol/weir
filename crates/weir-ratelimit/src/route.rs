@@ -100,6 +100,10 @@ impl BucketKey {
         self.resource == Resource::Interactions
     }
 
+    pub fn is_webhook(&self) -> bool {
+        self.resource == Resource::Webhooks
+    }
+
     pub fn bypasses_global(&self) -> bool {
         matches!(
             self.resource,

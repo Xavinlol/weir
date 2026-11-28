@@ -665,12 +665,13 @@ impl RedisRateLimiter {
                     return AcquireResult::TokenDisabled;
                 }
             }
-            AuthType::Webhook => {
+            AuthType::Webhook if key.is_webhook() => {
                 let hkey = self.webhook_health_key(&key.major_id);
                 if self.is_health_disabled(&hkey).await {
                     return AcquireResult::WebhookDisabled;
                 }
             }
+            AuthType::Webhook => {}
         }
 
         let token_id = Self::token_id(auth);
@@ -898,7 +899,7 @@ impl RedisRateLimiter {
             return HealthEvent::CloudflareBanned;
         }
 
-        if key.is_interaction() {
+        if key.is_interaction() || (matches!(auth, AuthType::Webhook) && !key.is_webhook()) {
             return HealthEvent::None;
         }
 

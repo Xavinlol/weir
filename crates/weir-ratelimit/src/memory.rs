@@ -237,7 +237,10 @@ impl MemoryRateLimiter {
             return AcquireResult::TokenDisabled;
         }
 
-        if matches!(auth, AuthType::Webhook) && self.webhook_health.is_disabled(&key.major_id) {
+        if matches!(auth, AuthType::Webhook)
+            && key.is_webhook()
+            && self.webhook_health.is_disabled(&key.major_id)
+        {
             return AcquireResult::WebhookDisabled;
         }
 
@@ -406,7 +409,7 @@ impl MemoryRateLimiter {
                     return HealthEvent::TokenDisabled;
                 }
             }
-            AuthType::Webhook => {
+            AuthType::Webhook if key.is_webhook() => {
                 if status == 404 {
                     if self
                         .webhook_health
@@ -418,6 +421,7 @@ impl MemoryRateLimiter {
                     self.webhook_health.report_success(&key.major_id);
                 }
             }
+            AuthType::Webhook => {}
         }
 
         HealthEvent::None
@@ -605,6 +609,28 @@ mod tests {
         }
         assert!(matches!(
             manager.acquire(&auth, &key).await,
+            AcquireResult::Allowed
+        ));
+    }
+
+    #[tokio::test]
+    async fn non_webhook_404s_never_disable() {
+        let manager = MemoryRateLimiter::new(ManagerConfig {
+            webhook_404_threshold: 2,
+            ..Default::default()
+        });
+        let auth = AuthType::Webhook;
+        let missing = test_key("GET", Resource::Invites, "!");
+        let other = test_key("GET", Resource::Unknown, "!");
+
+        for _ in 0..5 {
+            assert_eq!(
+                manager.report_response(&auth, &missing, 404, true),
+                HealthEvent::None
+            );
+        }
+        assert!(matches!(
+            manager.acquire(&auth, &other).await,
             AcquireResult::Allowed
         ));
     }
