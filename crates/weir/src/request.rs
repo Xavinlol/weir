@@ -1,13 +1,14 @@
 use base64::alphabet::STANDARD;
 use base64::engine::general_purpose::{GeneralPurpose, NO_PAD_INDIFFERENT};
 use base64::Engine;
+use weir_ratelimit::route::fnv1a;
 
 const BOT_ID: GeneralPurpose = GeneralPurpose::new(&STANDARD, NO_PAD_INDIFFERENT);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Auth {
     Bot { bot_id: String },
-    Bearer { bot_id: String },
+    Bearer { token_key: String },
     None,
 }
 
@@ -25,8 +26,9 @@ impl Auth {
             .strip_prefix("Bearer ")
             .or_else(|| value.strip_prefix("bearer "))
         {
-            let bot_id = extract_bot_id(token).unwrap_or_default();
-            Self::Bearer { bot_id }
+            Self::Bearer {
+                token_key: format!("bearer:{:016x}", fnv1a(token)),
+            }
         } else {
             Self::None
         }
@@ -79,11 +81,11 @@ mod tests {
 
     #[test]
     fn parse_bearer_token() {
-        let auth = Auth::from_header("Bearer MTIzNDU2Nzg5.Zm9v.YmFy");
-        match auth {
-            Auth::Bearer { bot_id } => assert_eq!(bot_id, "123456789"),
-            other => panic!("expected Bearer, got {other:?}"),
-        }
+        let a = Auth::from_header("Bearer opaque-access-token");
+        let b = Auth::from_header("Bearer another-access-token");
+        assert!(matches!(&a, Auth::Bearer { token_key } if token_key.starts_with("bearer:")));
+        assert_eq!(a, Auth::from_header("bearer opaque-access-token"));
+        assert_ne!(a, b);
     }
 
     #[test]

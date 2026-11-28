@@ -172,7 +172,7 @@ pub fn parse_bucket_key(method: &str, path: &str) -> BucketKey {
 }
 
 #[inline]
-fn fnv1a(s: &str) -> u64 {
+pub fn fnv1a(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
     })

@@ -64,7 +64,7 @@ pub async fn handle(
 
     let (auth_label, bot_id) = match &auth_type {
         AuthType::Bot(id) => ("bot", id.as_str()),
-        AuthType::Bearer(id) => ("bearer", id.as_str()),
+        AuthType::Bearer(_) => ("bearer", ""),
         AuthType::Webhook => ("webhook", ""),
     };
     let route_label = metrics_route(path);
@@ -395,11 +395,11 @@ fn extract_auth_type(headers: &axum::http::HeaderMap) -> AuthType {
         let auth = Auth::from_header(auth_header);
         match auth {
             Auth::Bot { bot_id } if !bot_id.is_empty() => AuthType::Bot(bot_id),
-            Auth::Bearer { bot_id } if !bot_id.is_empty() => AuthType::Bearer(bot_id),
-            Auth::Bot { .. } | Auth::Bearer { .. } => {
-                warn!("auth header present but bot_id extraction failed, treating as webhook");
+            Auth::Bot { .. } => {
+                warn!("bot token has no decodable id, treating as unauthenticated");
                 AuthType::Webhook
             }
+            Auth::Bearer { token_key } => AuthType::Bearer(token_key),
             Auth::None => AuthType::Webhook,
         }
     } else {
